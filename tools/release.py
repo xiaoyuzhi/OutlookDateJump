@@ -557,12 +557,36 @@ def ensure_tag(tag, publish, changelog_note):
             rc, _, err = sh(["git", "push", remote, tag], check=False)
             if rc == 0:
                 note("已推送 tag 到 %s" % remote)
+                continue
+            last = err.strip().splitlines()[-1] if err.strip() else ""
+            # 区分"远程不存在"和"凭据失效"：后者的原始报错是裸 403，很容易被误读
+            if "403" in last or "401" in last or "Authentication" in last.lower():
+                note("推送 tag 到 %s 失败：凭据无效或已过期（HTTP 403/401）" % remote)
+                hint = _credential_hint(remote)
+                if hint:
+                    note("  " + hint)
+            elif "does not appear to be a git repository" in last or "Could not read" in last:
+                note("推送 tag 到 %s 跳过：该远程未配置或不可达" % remote)
             else:
-                # 已存在且内容一致时 git 也会返回非 0（Everything up-to-date 其实是 0）
-                last = err.strip().splitlines()[-1] if err.strip() else ""
-                note("推送 tag 到 %s 未成功（若未配置该远程可忽略）: %s" % (remote, last))
+                note("推送 tag 到 %s 未成功: %s" % (remote, last))
     else:
         note("[dry-run] 将推送 tag 到 origin / gitee")
+
+
+def _credential_hint(remote):
+    """针对凭据失效给出可执行的下一步，而不是让用户对着 403 发愣。"""
+    url = ""
+    rc, out, _ = sh(["git", "remote", "get-url", remote], check=False)
+    if rc == 0:
+        url = out.strip()
+    if "gitee" in url:
+        return ("Gitee 凭据已失效（常见于更换或删除了旧令牌）。可以：\n"
+                "          1) 重新执行一次 git push 并按提示登录/输入新令牌，凭据会被记住；\n"
+                "          2) 或设 GITEE_TOKEN 环境变量只给本脚本用。")
+    if "github" in url:
+        return ("GitHub 凭据已失效。可重新 git push 触发登录，"
+                "或设 GH_TOKEN 环境变量。")
+    return "请检查该远程的登录凭据。"
 
 
 # ---------------------------------------------------------------------------
@@ -640,7 +664,12 @@ def publish_gitee(version, tag, changelog, assets, publish):
     status, me = http_json("https://gitee.com/api/v5/user", token, platform="gitee",
                            allow_fail=True)
     if status != 200:
-        die("Gitee 令牌无效 (HTTP %s): %s" % (status, (me or {}).get("_error", "")[:300]))
+        die("Gitee 令牌无效 (HTTP %s): %s\n"
+            "  Gitee 令牌可能已过期或被删除。请到\n"
+            "  https://gitee.com/profile/personal_access_tokens 重新生成（需 projects 权限），\n"
+            "  然后设置为环境变量：setx GITEE_TOKEN \"<新令牌>\"\n"
+            "  （setx 只影响新开的终端；当前窗口可用 $env:GITEE_TOKEN=\"...\" 临时生效）"
+            % (status, (me or {}).get("_error", "")[:300]))
     note("令牌身份: %s" % (me or {}).get("login", "?"))
 
     # 查已有 Release（Gitee 没有 "按 tag 查" 的接口，只能拉列表比对）
@@ -753,10 +782,21 @@ def main():
 
     print("\n[3/3] 发布到 Releases")
     results = []
+    failed = []
+
+    def run(platform, fn):
+        """单平台失败不应拖垮另一个平台——先跑完，最后统一汇总。"""
+        try:
+            results.append(fn(version, tag, changelog, assets, args.publish))
+        except SystemExit as e:
+            # die() 走的是 SystemExit；记下来继续，避免 GitHub 成功却因 Gitee
+            # 令牌失效而看不到任何结果。
+            failed.append((platform, str(e.code) if e.code else "1"))
+
     if args.platform in ("all", "github"):
-        results.append(publish_github(version, tag, changelog, assets, args.publish))
+        run("github", publish_github)
     if args.platform in ("all", "gitee"):
-        results.append(publish_gitee(version, tag, changelog, assets, args.publish))
+        run("gitee", publish_gitee)
 
     print("\n" + "=" * 68)
     ok = False
@@ -765,14 +805,18 @@ def main():
             continue
         ok = True
         print("%-8s %s" % (r["platform"], r["url"]))
+    if failed:
+        for name, _c in failed:
+            print("%-8s 失败（详见上方错误）" % name)
     if not ok:
-        print("没有任何平台完成发布（缺令牌或远程地址）。")
-        print("提示：设 GITHUB_TOKEN / GITEE_TOKEN 环境变量后重试。")
+        print("没有任何平台完成发布（缺令牌、令牌失效或远程地址未配置）。")
+        print("提示：设 GH_TOKEN / GITEE_TOKEN 环境变量后重试。")
+        print("=" * 68)
         return 2
     print("=" * 68)
     if not args.publish:
         print("\n以上为预演结果。确认无误后加 --publish 真正发布。")
-    return 0
+    return 0 if not failed else 1
 
 
 if __name__ == "__main__":
