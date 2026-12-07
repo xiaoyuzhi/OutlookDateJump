@@ -152,9 +152,40 @@ SHA256("file:///e:/.../outlookdatejump-v1.4.2-setup/outlookdatejump.vsto")
 | 生成两个分发包 | `python tools/make_packages.py`（需先跑过 build_publish.cmd） |
 | 编译检查 | `tools/compile_check.cmd`（输出到 `obj\scratch\`，不触碰被 Outlook 锁定的 `bin\Release`） |
 | 发布产物 | `OutlookDateJump/bin/Release/app.publish/`（setup.exe + OutlookDateJump.vsto） |
+| 发布到 Releases | `python tools/release.py`（预演）/ `python tools/release.py --publish`（正式发布） |
 
 构建即自动注册到当前用户 Outlook（HKCU，LoadBehavior=3），重启 Outlook 即生效；
 正式安装包供其他机器部署（首次启动弹出信任提示时点「安装」）。
+
+### 发布到 GitHub / Gitee Releases
+
+`tools/release.py` 一条命令完成两个平台的发版，**幂等**——重复运行不会重复建 Release 或重复传资产：
+
+```bash
+python tools/release.py             # 预演：校验资产/tag/令牌，不产生任何变更
+python tools/release.py --publish   # 真正发布
+python tools/release.py --publish --platform gitee   # 只发一个平台
+```
+
+它做的事：
+
+1. 读 `VERSION` 推导 tag（默认 `V1.4.3`，可用 `--tag-prefix v` 改小写）
+2. 从 `CHANGELOG.md` 抽出对应版本那一节，作为 Release 说明
+3. 校验 `dist/` 下两个 zip 存在、非空、可正常解压
+4. 创建并推送 tag（已存在则复用，**绝不移动已发布的 tag**）
+5. 创建 Release（已存在则复用）+ 上传资产（同名则跳过）
+
+令牌来源（按优先级）：
+
+| 平台 | 环境变量 | 兜底 |
+|------|----------|------|
+| GitHub | `GITHUB_TOKEN` / `GH_TOKEN` | git 凭据管理器（本机已 `git push` 过即可用） |
+| Gitee | `GITEE_TOKEN` | 无——凭据管理器里存的是**登录密码**，而 Gitee API 只认 Personal Access Token |
+
+> GitHub token 需 `repo` 权限；Gitee token 在 <https://gitee.com/profile/personal_access_tokens> 生成，需 `projects` 权限。
+> 脚本只从环境变量/凭据管理器读取令牌，**不写入任何文件**，输出里仅显示前 4 位与长度。
+
+发布前要求工作区干净（避免把未提交改动发出去）；`--publish` 时不干净会直接拒绝。
 
 ---
 
@@ -380,6 +411,7 @@ OutlookSelectDate/
 │   ├── make_packages.py       产出「安装版 + 绿色版」两个分发 zip（dist/）
 │   │                          安装版解压目录名**不含版本号**（OutlookDateJump-Setup），
 │   │                          并生成 Install-ODJ.ps1 / 安装.cmd（固定暂存目录安装）
+│   ├── release.py             发布到 GitHub / Gitee Releases（读 VERSION + CHANGELOG，幂等）
 │   ├── vsto_inclusion.py      VSTO 受信任清单（Inclusion List）增删工具
 │   ├── make_icon.ps1          由 Calendar.png 生成 64×64 CalendarIcon.png
 │   ├── verify_uia.py          无头验证：UIA 触发按钮 + 实测弹窗
