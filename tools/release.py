@@ -207,8 +207,149 @@ def _from_git_credential(host):
     return None
 
 
+def classify_github_token(token):
+    """按前缀判断 GitHub 令牌种类。返回 (kind, human, can_scope)。
+
+    GitHub 的令牌前缀是有含义的（官方文档）：
+      ghp_        classic personal access token —— 有显式 scopes，可在设置页随时撤销/收窄
+      github_pat_ fine-grained PAT             —— 按仓库+权限授权，能设过期（**推荐**）
+      gho_        OAuth token（gh CLI / GCM 登录产生）—— 没有可编辑的 scope，
+                  也没有单独的"过期时间"设置页；撤销只能通过取消授权
+      ghs_        GitHub App 的 server-to-server token（不该出现在开发机凭据里）
+      ghu_        GitHub App 的 user-to-server token
+    """
+    if token.startswith("github_pat_"):
+        return "fine-grained", "fine-grained PAT（按仓库授权，可设过期）", True
+    if token.startswith("ghp_"):
+        return "classic", "classic PAT（有独立 scopes，可在设置页收窄/撤销）", True
+    if token.startswith("gho_"):
+        return "oauth", "OAuth 令牌（由 gh CLI / Git 凭据管理器登录产生）", False
+    if token.startswith("ghs_"):
+        return "app-server", "GitHub App server token（不应出现在开发机）", False
+    if token.startswith("ghu_"):
+        return "app-user", "GitHub App user token", False
+    return "unknown", "未知格式", False
+
+
+def check_github_token(token, src):
+    """检查 GitHub 令牌的权限面。
+
+    只做**只读探测**，不发任何写请求。发现问题时打印建议但**不阻断发布**——
+    发版本务不该被安全提醒卡住，但用户必须知道风险。
+
+    返回 (ok, scope_info)；ok=False 表示令牌本身不可用（会 die）。
+    """
+    status, me = http_json("https://api.github.com/user", token, allow_fail=True)
+    if status != 200:
+        die("GitHub 令牌无效 (HTTP %s): %s"
+            % (status, str((me or {}).get("_error", ""))[:300]))
+
+    login = (me or {}).get("login", "?")
+    kind, human, can_scope = classify_github_token(token)
+
+    note("令牌身份: %s" % login)
+    note("令牌类型: %s" % human)
+
+    # classic PAT 有 X-OAuth-Scopes 头；其他类型没有（fine-grained 用权限模型）
+    scopes = _last_response_scopes()
+    problems = []
+
+    if kind == "classic" and scopes:
+        note("令牌 scopes: %s" % scopes)
+        want = {"repo", "workflow", "gist", "admin:org", "admin:public_key",
+                "delete_repo", "write:packages", "admin:repo_hook"}
+        extra = sorted(set(s.strip() for s in scopes.split(",") if s.strip()) & want)
+        # 发版只需要 repo；workflow/gist/admin:* 都是多余的
+        redundant = [s for s in extra if s != "repo"]
+        if redundant:
+            problems.append(
+                "scope 过宽：多出 %s。发布只需要 repo，建议改用 fine-grained PAT "
+                "并只授权 Contents: Read and write。" % ", ".join(redundant))
+    elif kind == "oauth":
+        problems.append(
+            "这是 OAuth 令牌，权限面由当初授权的 app 决定（通常远超所需），"
+            "且没有单独的 scope 和过期设置页，只能通过取消授权撤销。")
+    elif kind == "fine-grained":
+        note("（fine-grained PAT 的权限按仓库授予，可在设置页核对）")
+
+    if problems:
+        bar = "  " + "!" * 64
+        print()
+        print(bar)
+        for p in problems:
+            for i, line in enumerate(_wrap_cjk(p, 60)):
+                print("  " + ("⚠ 安全提示: " if i == 0 else "           ") + line)
+        print("  建议: https://github.com/settings/tokens?type=beta 创建 fine-grained PAT，")
+        print("        Repository access 只选本仓库，Permissions 只给")
+        print("        Contents: Read and write，并设置较短的过期时间。")
+        print("  然后把令牌放进环境变量 GH_TOKEN（优先级高于 git 凭据管理器）：")
+        print('        setx GH_TOKEN "github_pat_..."')
+        print(bar)
+
+    # 供 publish 复用的上下文
+    return {"login": login, "kind": kind, "scopes": scopes}
+
+
+def _last_response_scopes():
+    """从最近一次 http_json 响应里取 X-OAuth-Scopes（由 _record_scopes 存下）。"""
+    return _LAST_HEADERS.get("scopes")
+
+
+def _wrap_cjk(text, width):
+    """按显示宽度折行（中文算 2 列）。
+
+    中文排版的三条基本规则，都照顾到：
+      * 不让「，。；：、）」等收尾标点落在行首；
+      * 不让「（《『「」等起始符号留在行尾（会与其后内容分离）；
+      * 不把英文单词/标识符从中间劈开（fine-grained 不该断成 f|ine-grained）。
+    """
+    NO_LINE_START = "，。；：、）」』》！？%,.;:)]}"
+    NO_LINE_END = "（《『「([{"
+
+    def disp(s):
+        return sum(2 if ord(c) > 0x2E80 else 1 for c in s)
+
+    out, cur, w = [], "", 0
+    for ch in text:
+        cw = 2 if ord(ch) > 0x2E80 else 1
+        if w + cw > width and cur:
+            # 收尾标点：宁可本行超一点，也不让它掉到下一行开头
+            if ch in NO_LINE_START:
+                cur += ch
+                w += cw
+                continue
+            # 英文/数字串：若断点落在词中间，回退到最近的词边界
+            if ch.isalnum() or ch in "-_/.":
+                idx = len(cur)
+                while idx > 0 and (cur[idx - 1].isalnum() or cur[idx - 1] in "-_/."):
+                    idx -= 1
+                if 0 < idx < len(cur) and disp(cur[:idx]) >= width * 0.4:
+                    carry, cur = cur[idx:], cur[:idx]
+                    out.append(cur)
+                    cur, w = carry + ch, disp(carry) + cw
+                    continue
+            # 起始符号不该留在行尾（会与其后的内容分离）
+            if cur and cur[-1] in NO_LINE_END:
+                moved = cur[-1]
+                cur = cur[:-1]
+                out.append(cur)
+                cur, w = moved + ch, disp(moved) + cw
+                continue
+            out.append(cur)
+            cur, w = ch, cw
+        else:
+            cur += ch
+            w += cw
+    if cur:
+        out.append(cur)
+    return out
+
+
 def resolve_token(platform):
     """按优先级解析令牌：环境变量 -> （仅 GitHub）git 凭据管理器。
+
+    优先级刻意让环境变量高于凭据管理器：这样你可以只在某个终端里
+    临时用一把最小权限的 fine-grained PAT，而不影响 git push 用的登录凭据。
 
     为什么 Gitee 不走凭据管理器兜底：
       Git 凭据里存的是 **登录密码**，而 Gitee 的 Releases API 只认
@@ -217,7 +358,7 @@ def resolve_token(platform):
       与其给出误导性的失败，不如明确提示用户去生成 token。
     """
     env_names = {
-        "github": ["GITHUB_TOKEN", "GH_TOKEN"],
+        "github": ["GH_TOKEN", "GITHUB_TOKEN"],
         "gitee": ["GITEE_TOKEN"],
     }[platform]
     for name in env_names:
@@ -226,7 +367,8 @@ def resolve_token(platform):
             return v, "env:%s" % name
 
     if platform == "github":
-        # GitHub 的 PAT 可以当 https 密码用，GCM 存的就是它，可以直接复用
+        # 凭据管理器里可能存的是 PAT，也可能是 gh/GCM 登录产生的 OAuth 令牌；
+        # 后者会被 check_github_token 识别并提示。
         v = _from_git_credential("github.com")
         if v:
             return v, "git-credential(github.com)"
@@ -236,6 +378,11 @@ def resolve_token(platform):
 # ---------------------------------------------------------------------------
 # HTTP（用标准库，避免给贡献者增加 requests 依赖）
 # ---------------------------------------------------------------------------
+# 最近一次响应的关键头。GitHub 只在响应头里给 classic PAT 的 scopes，
+# 而 urllib 的返回值里拿不到头，所以在这里记一笔供 check_github_token 使用。
+_LAST_HEADERS = {}
+
+
 def http_json(url, token, method="GET", payload=None, platform="github",
               extra_headers=None, allow_fail=False):
     """发一个 JSON 请求，返回 (status, dict/list 或 None)。"""
@@ -265,6 +412,10 @@ def http_json(url, token, method="GET", payload=None, platform="github",
     req = urllib.request.Request(actual_url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            # 记录 scopes，供权限检查使用（GitHub 特有）
+            sc = resp.headers.get("X-OAuth-Scopes")
+            if sc is not None:
+                _LAST_HEADERS["scopes"] = sc.strip()
             raw = resp.read().decode("utf-8", "replace")
             if not raw.strip():
                 return resp.status, None
@@ -420,7 +571,7 @@ def ensure_tag(tag, publish, changelog_note):
 def publish_github(version, tag, changelog, assets, publish):
     token, src = resolve_token("github")
     if not token:
-        note("未找到 GitHub 令牌，跳过 GitHub（可设 GITHUB_TOKEN 环境变量）")
+        note("未找到 GitHub 令牌，跳过 GitHub（可设 GH_TOKEN 环境变量）")
         return None
     slug = repo_slug("origin")
     if not slug:
@@ -430,11 +581,8 @@ def publish_github(version, tag, changelog, assets, publish):
     api = "https://api.github.com/repos/%s/%s" % (owner, repo)
     note("GitHub: %s/%s  令牌来自 %s" % (owner, repo, src))
 
-    # 令牌自检
-    status, me = http_json("https://api.github.com/user", token, allow_fail=True)
-    if status != 200:
-        die("GitHub 令牌无效 (HTTP %s): %s" % (status, (me or {}).get("_error", "")[:300]))
-    note("令牌身份: %s" % (me or {}).get("login", "?"))
+    # 令牌自检 + 权限面检查（只读，发现问题只提示不阻断）
+    check_github_token(token, src)
 
     # 查已有 Release
     status, rel = http_json("%s/releases/tags/%s" % (api, tag), token, allow_fail=True)
