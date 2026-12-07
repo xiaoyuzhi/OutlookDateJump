@@ -372,15 +372,23 @@ def tag_sha(tag):
 
 
 def ensure_tag(tag, publish, changelog_note):
-    """确保本地有 tag；已存在但指向别的提交则报错（不擅自移动已发布的 tag）。"""
+    """确保本地有 tag 并已推送。
+
+    tag 已存在但指向别的提交时**只警告不报错**：tag 一旦发布就不该移动，
+    但版本发布之后往往还会有文档/工具类提交（例如给同一版本补一个资产）。
+    这种情况应当继续走"复用已有 Release + 跳过已有资产"的幂等路径，
+    而不是把用户挡在门外。
+    """
     want = head_sha()
     if tag_exists(tag):
         got = tag_sha(tag)
         if got and got != want:
-            die("tag %s 已存在但指向 %s，而当前 HEAD 是 %s。\n"
-                "为安全起见不移动已存在的 tag——请确认版本号是否该递增，"
-                "或先删除该 tag 再重试。" % (tag, got[:7], want[:7]))
-        note("tag 已存在且指向当前提交: %s" % tag)
+            note("注意: tag %s 已存在于提交 %s（当前 HEAD 是 %s）"
+                 % (tag, got[:7], want[:7]))
+            note("      将复用该 tag，不移动它（tag 一旦发布就不该改写）。")
+            note("      若这些新提交需要单独发版，请先递增 VERSION。")
+        else:
+            note("tag 已存在且指向当前提交: %s" % tag)
     else:
         # annotated tag，附一句发布说明
         msg = changelog_note or ("Release %s" % tag)
@@ -399,8 +407,9 @@ def ensure_tag(tag, publish, changelog_note):
             if rc == 0:
                 note("已推送 tag 到 %s" % remote)
             else:
-                note("推送 tag 到 %s 失败（若未配置该远程可忽略）: %s"
-                     % (remote, err.strip().splitlines()[-1] if err.strip() else ""))
+                # 已存在且内容一致时 git 也会返回非 0（Everything up-to-date 其实是 0）
+                last = err.strip().splitlines()[-1] if err.strip() else ""
+                note("推送 tag 到 %s 未成功（若未配置该远程可忽略）: %s" % (remote, last))
     else:
         note("[dry-run] 将推送 tag 到 origin / gitee")
 
