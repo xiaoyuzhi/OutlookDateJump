@@ -50,6 +50,13 @@ namespace OutlookDateJump
         // 防止 MouseDown 与 Click 重复确认
         private bool _confirmed;
 
+        /// <summary>
+        /// 用户是否显式选过「具体的日」（点「日」下拉，或点日历上的某一天）。
+        /// false 表示只选了年/月——此时改年/月应默认落到该月 1 号，
+        /// 而不是沿用上一次的日号（否则从 12-07 切到 3 月会跳到 3-07）。
+        /// </summary>
+        private bool _dayPinned;
+
         public DatePickerWindow() : this(DateTime.Today)
         {
         }
@@ -811,12 +818,21 @@ namespace OutlookDateJump
 
             Cal.DisplayDate = initial;
             Cal.SelectedDate = initial;
+
+            // 上面给 Cal.SelectedDate 赋值会同步触发 Cal_SelectedDatesChanged，
+            // 把 _dayPinned 置为 true。但「打开窗口时默认定位今天」不算用户
+            // 显式选了日，必须复位——否则用户只改年/月仍会沿用今天的日号，
+            // 而不是默认落到该月 1 号。
+            _dayPinned = false;
         }
 
         private void SetDate(DateTime dt)
         {
             // 与 InitCombos 同理：先按目标日期重建三个窗口，再选中。
             // 「今天」按钮 / 日历点选都走这里，目标日期可能远在当前窗口之外。
+            // 这两个入口都是「点名了某个具体日期」，故标记为已钉住日号，
+            // 之后用户只改年/月时保留该日号（跨月由 FillDayWindow 夹紧到月末）。
+            _dayPinned = true;
             _busy = true;
             try
             {
@@ -912,6 +928,13 @@ namespace OutlookDateJump
                 int y = (int)CmbYear.SelectedItem;
                 int m = (int)CmbMonth.SelectedItem;
 
+                // 用户亲自动了「日」下拉，从此认定为「已选具体日期」，
+                // 之后改年/月要保留这个日号。
+                if (sender == CmbDay)
+                {
+                    _dayPinned = true;
+                }
+
                 // 哪个下拉变了，就以其新选中值为锚点重建哪个窗口（选中项恒居中）；
                 // 点到边界项即重新锚定，于是一步步能滑到任意年月日。
                 if (sender == CmbYear)
@@ -926,7 +949,14 @@ namespace OutlookDateJump
                 // 关键：年/月变化时先重算「日」窗口（如 31 日切到 2 月收拢为月末），
                 // 否则 new DateTime 会抛异常被吞掉，Cal.SelectedDate 保持旧值，
                 // 点「跳转」就会跳回原日期——表现为“第一次没反应”。
-                int curDay = (CmbDay.SelectedItem is int d0) ? d0 : DateTime.DaysInMonth(y, m);
+                //
+                // 日号来源：
+                //   已显式选过日  -> 沿用该日号（跨月时由 FillDayWindow 夹紧到月末）；
+                //   只选了年/月   -> 默认 1 号（需求：未选具体日期就跳该月 1 号），
+                //                    不能沿用「今天」的日号，否则 12-07 切到 3 月会跳 3-07。
+                int curDay = (sender != CmbDay && !_dayPinned)
+                    ? 1
+                    : ((CmbDay.SelectedItem is int d0) ? d0 : DateTime.DaysInMonth(y, m));
                 FillDayWindow(y, m, curDay);
 
                 if (CmbDay.SelectedItem == null)
@@ -966,6 +996,9 @@ namespace OutlookDateJump
             var dt = Cal.SelectedDate.Value;
             Trace("Cal_SelectedDatesChanged dt=" + dt.ToString("yyyy-MM-dd") +
                   " CmbDay.Item=" + (CmbDay.SelectedItem ?? "null"));
+
+            // 点日历某一天 = 用户选定了具体日期，之后改年/月保留该日号。
+            _dayPinned = true;
 
             _busy = true;
             try
