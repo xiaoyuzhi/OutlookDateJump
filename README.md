@@ -2,11 +2,12 @@
 
 为经典版 Outlook 日历功能区添加**「跳转日期」大按钮**：点击弹出**年/月/日三下拉框 + 日历点选**的选择窗口，
 三处选择彼此联动（天数随年月自动重算、含闰年），确认后日历视图立即跳转。
+**只选年/月、不选具体日期时，默认跳到该月 1 号**。
 **双击日历上任意日期 = 直接跳转**，无需再点「跳转」按钮。
 替代内置「转到日期」对话框只能手动录入、无法快速点选年份的交互。
 
 - 产品名：Outlook 日期跳转
-- 作者/版权：xiaoxiaoyu (379008610@qq.com) · Copyright © 2026 xiaoxiaoyu · 本项目以 [MIT 许可证](LICENSE) 开源
+- 作者/版权：xiaoyuzhi (379008610@qq.com) · Copyright © 2026 xiaoyuzhi · 本项目以 [MIT 许可证](LICENSE) 开源
 - 技术栈：VSTO 4.0 Add-in（C# / .NET Framework 4.7.2）+ Ribbon XML + WPF + Outlook COM
 
 > **免责声明**：本项目为个人开发的第三方工具，与 Microsoft Corporation 无任何关联，未获 Microsoft 授权、赞助或认可。文中提及的「Microsoft」「Outlook」「Visual Studio」等名称均为 Microsoft Corporation 的商标，仅用于说明兼容性。使用本软件的风险与后果由使用者自行承担。
@@ -75,17 +76,58 @@
 
 | 版本 | 包名 | 内容 | 适用场景 |
 |------|------|------|----------|
-| **安装版** | `dist/OutlookDateJump-v<ver>-Setup.zip` | ClickOnce `setup.exe` + `.vsto` + `Application Files` + 自签证书 `.cer` + 使用说明 | 分发给普通用户，走标准安装/卸载流程 |
+| **安装版** | `dist/OutlookDateJump-v<ver>-Setup.zip` | ClickOnce `setup.exe` + `.vsto` + `Application Files` + `安装.cmd` / `Install-ODJ.ps1` + 自签证书 `.cer` + 使用说明 | 分发给普通用户，走标准安装/卸载流程；**升级无需先卸载** |
 | **绿色版** | `dist/OutlookDateJump-v<ver>-Portable.zip` | 免安装目录：`|vstolocal` 清单 + DLL + 注册/卸载脚本 + 使用说明 | 免管理员权限、免安装、目录可整体搬移 |
 
 ### 安装版（ClickOnce）
 
 | 操作 | 方式 |
 |------|------|
-| 安装 | 解压后双击 `setup.exe` |
+| 安装 | 解压后双击 **`安装.cmd`**（推荐）；它会先把载荷复制到固定目录再安装 |
+| 升级 | 解压新包，再次双击 `安装.cmd`，**无需先卸载旧版** |
 | 卸载 | Windows「设置 → 应用」中卸载「Outlook 日期跳转」 |
 | 运行前提 | Outlook 桌面版 + .NET Framework 4.7.2+ + **VSTO Runtime 4.0**；缺 VSTO Runtime 时表现为「装成功但功能区没按钮」 |
-| 证书 | 自签名 `CN=OutlookDateJump`，首次会提示「未知发布者」→ 点「仍要运行」；或先导入同目录 `OutlookDateJump.cer` 到受信任根证书 |
+| 证书 | 自签名 `CN=OutlookDateJump`；`安装.cmd` 会自动导入当前用户「受信任根 / 受信任发布者」，一般无需手工操作 |
+
+#### 为什么必须用 `安装.cmd` 而不是直接双击 `setup.exe`
+
+**ClickOnce 用「部署清单的绝对 URL」识别产品身份**，实测确认：
+
+```
+卸载注册表键名 = SHA256( 部署清单 URL 的小写 UTF-8 )
+SHA256("file:///e:/.../outlookdatejump-v1.4.2-setup/outlookdatejump.vsto")
+  = 0ACE375B937085AD9B1D94F41A5D75287205131A4120365FCA2E5EC8A2999EB9
+```
+
+所以只要安装源路径带版本号（`v1.4.2-Setup` / `v1.4.3-Setup` …），每次升级 URL 就变、
+键名随之变，ClickOnce 会把新版本判定成**另一个产品**并拒绝覆盖：
+
+> 由于已经安装了另一版本的自定义项且不能从该位置升级，无法安装该自定义项。
+> 若要安装此版本自定义项，请首先使用「添加或删除程序」卸载此程序…
+
+`安装.cmd`（内部是 `Install-ODJ.ps1`）把载荷复制到**固定暂存目录**后再安装：
+
+```
+%LOCALAPPDATA%\OutlookDateJump-Deployment\
+```
+
+该路径不含版本号、也不随「你把 zip 解压到哪里」变化，于是部署 URL 恒定，
+升级直接原地覆盖。
+
+> ⚠️ **一次性迁移**：若你之前用旧方式（直接双击 `setup.exe`，从带版本号的目录）装过，
+> 第一次跑 `安装.cmd` 仍会提示「已安装另一版本」。这是因为旧实例的部署 URL 与新固定路径不同。
+> 手动卸载一次旧版即可，**此后所有升级都无需再卸载**。
+
+#### 三类安装错误的区分
+
+| 弹窗文案 | 含义 | 处理 |
+|---|---|---|
+| 「由于已经安装了另一版本…不能从该位置升级」 | 部署 URL 变了（换了安装源路径） | 卸载旧版一次（仅迁移时需要） |
+| 「已经安装了一个相同的应用程序…请修改清单版本或卸载」 | **同版本号**重复安装（ClickOnce 不允许同版本覆盖） | 卸载后重装；正常升级到更高版本不会出现 |
+| 「证书或其位置不受信任」 | 自签证书未进受信任根 | 双击 `.cer` 导入，或直接重跑 `安装.cmd` |
+
+> `安装.cmd` 不依赖 `VSTOInstaller` 的退出码判断结果（该退出码在同版本重复安装等场景下不可靠），
+> 而是**回读注册表中的实际版本**再下结论，因此不会把失败误报成「安装完成」。
 
 ### 绿色版（免安装 / 便携）
 
@@ -157,6 +199,10 @@ flowchart LR
 - 日历置于圆角描边卡片内，**填满窗体剩余空间**（实测 568×558，占窗体 91.6% × 77.5%）
 - 今天 / 跳转 / 取消 三按钮（96×38，17px），主题主色样式
 - **双击日历任意一天 = 直接跳转**，无需再点「跳转」
+- **日号的两种来源**（`_dayPinned` 标志区分）：
+  - 只改了年/月、没碰「日」下拉也没点日历 → 落到**该月 1 号**
+  - 显式选过日（点「日」下拉或点日历某天）→ 之后改年/月**保留该日号**，跨月时夹紧到月末（如 31 日切到 2 月变 28/29 日）
+  - 打开窗口时的「默认定位今天」不算用户选了日，因此首次改年/月仍按 1 号处理
 
 主题加载（在 `WpfHelper` 创建 WPF Application 时合并进 `Application.Resources`）：
 
@@ -290,6 +336,21 @@ if (view != null) view.GoToDate(date);
    - XAML 命名空间 `https://handyorg.github.io/handycontrol`；**没有 `hc:Button`**（按钮用原生 `Button` + 主题默认样式）。
    - 根元素换成 `hc:Window` 后，代码隐藏基类必须同步为 `HandyControl.Controls.Window`，否则 CS0263「分部声明基类不一致」。
    - 主题资源实际是 `HandyControl.g.resources` 里的 BAML（`themes/skindefault.baml`、`themes/theme.baml`）。
+10. **「每次升级都要先卸载旧版」的成因与修复**（v1.4.3）：
+    - 成因：ClickOnce 用**部署清单的绝对 URL** 识别产品身份，
+      `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\<键名>` 的键名
+      = `SHA256( URL 的小写 UTF-8 )`（已实测反推验证）。
+      旧安装包解压目录带版本号（`OutlookDateJump-v1.4.2-Setup`），升级到 v1.4.3 时
+      URL 变化 → 键名变化 → ClickOnce 视为两个不同产品 → 报
+      「已经安装了另一版本的自定义项且不能从该位置升级」。
+    - 修复：`make_packages.py` 把解压目录固定为 `OutlookDateJump-Setup`（不含版本号），
+      并附 `Install-ODJ.ps1` / `安装.cmd`：先把载荷复制到固定目录
+      `%LOCALAPPDATA%\OutlookDateJump-Deployment\` 再从那里安装，
+      使部署 URL 与「用户解压到哪里」解耦，升级可直接原地覆盖。
+    - 版本号仍体现在 zip 文件名、包内 `VERSION`、清单 `ApplicationVersion`。
+    - 副作用提醒：**改 `.ps1` 必须写 UTF-8 BOM**。Windows PowerShell 5.1 对无 BOM
+      的 .ps1 按 ANSI(GBK) 解析，中文注释/字符串会乱码并吃掉引号，导致脚本语法错乱
+      （本次实测踩到，表现为 `$stage` 莫名变 null）。
 
 ## 零编译替代版
 
@@ -317,6 +378,8 @@ OutlookSelectDate/
 │   ├── build_publish.cmd      一键构建 + ClickOnce 发布（正式产物）
 │   ├── compile_check.cmd      编译检查（输出到 obj\scratch，不碰 bin\Release）
 │   ├── make_packages.py       产出「安装版 + 绿色版」两个分发 zip（dist/）
+│   │                          安装版解压目录名**不含版本号**（OutlookDateJump-Setup），
+│   │                          并生成 Install-ODJ.ps1 / 安装.cmd（固定暂存目录安装）
 │   ├── vsto_inclusion.py      VSTO 受信任清单（Inclusion List）增删工具
 │   ├── make_icon.ps1          由 Calendar.png 生成 64×64 CalendarIcon.png
 │   ├── verify_uia.py          无头验证：UIA 触发按钮 + 实测弹窗

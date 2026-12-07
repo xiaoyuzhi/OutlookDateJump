@@ -59,6 +59,8 @@ Calendar2.png
 tools/shot_*.png
 # archify 渲染收据（含本机绝对路径）
 *.result.json
+# archify 渲染产物目录（大体积 HTML，含本机路径；图源见 docs/diagrams）
+.archify/
 # archify 原子交付失败留下的恢复目录
 .archify-remove-*/
 # 自动化运行日志

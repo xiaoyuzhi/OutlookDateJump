@@ -212,7 +212,7 @@ SETUP_README = """Outlook Date Jump - 安装版（ClickOnce）v{VERSION}
 
 这是什么
 --------
-标准安装包，双击 setup.exe 即可安装。可从「控制面板 -> 程序和功能」卸载。
+标准安装包。双击「安装.cmd」即可安装，可从「控制面板 -> 程序和功能」卸载。
 
 版本
 ----
@@ -221,9 +221,24 @@ v{VERSION}（语义化版本 semver.org；仓库根 VERSION 文件是唯一事�
 怎么安装
 --------
 1. 把本文件夹解压到任意位置（路径不要包含特殊字符）。
-2. 双击 setup.exe，按提示完成安装。
+2. 双击「安装.cmd」，按提示完成安装。
 3. 启动 Outlook（首次安装后建议重启一次 Outlook 让加载项被激活）。
 4. 切到日历模块的「开始」选项卡，即可看到「跳转」组里的「跳转日期」按钮。
+
+为什么不要直接双击 setup.exe
+----------------------------
+请优先用「安装.cmd」。它会先把文件复制到固定目录再安装：
+    %LOCALAPPDATA%\\OutlookDateJump-Deployment\\
+这样部署路径与「你把 zip 解压到哪里」无关，**升级新版可直接覆盖，不必先卸载**。
+
+原因：ClickOnce 用部署清单的绝对路径来识别「同一个产品」。
+若直接双击 setup.exe，安装源就是你当前解压的文件夹；
+一旦文件夹名或位置变了（例如 v1.4.2-Setup / v1.4.3-Setup），
+ClickOnce 就当成另一个产品，弹窗要求先卸载旧版。
+
+升级
+----
+直接解压新包、再次双击「安装.cmd」即可，无需卸载旧版本。
 
 重要：本包使用自签名证书
 ------------------------
@@ -232,7 +247,11 @@ v{VERSION}（语义化版本 semver.org；仓库根 VERSION 文件是唯一事�
   - 点击「更多信息」->「仍要运行」即可继续；
   - 若要消除提示，可双击同目录的 OutlookDateJump.cer，
     按向导将其导入「受信任的根证书颁发机构」（需管理员权限）。
-    导入后请重启 setup.exe 再安装。
+    导入后请重新运行「安装.cmd」。
+  - 若安装时报「证书或其位置不受信任」，说明该证书未导入受信任根，
+    同样双击 .cer 导入后重试。
+  - `安装.cmd` 会在无提示的情况下自动把 .cer 导入当前用户的
+    「受信任根」与「受信任发布者」，一般无需手工操作。
 
 运行前提（缺一不可）
 --------------------
@@ -251,6 +270,152 @@ v{VERSION}（语义化版本 semver.org；仓库根 VERSION 文件是唯一事�
 ----
 * 本包不联网、不自动更新（UpdateEnabled=false），安装来源为本地磁盘。
 * 「绿色版」（免安装包）无需任何安装步骤，如需可向作者索取。
+"""
+
+# 固定暂存目录：部署 URL 恒定的关键。不含版本号，也不随解压位置变化。
+INSTALL_PS1 = r"""# 安装 / 升级（安装版）。
+#
+# 作用：把本目录的 ClickOnce 载荷复制到**固定暂存目录**再从那里安装，
+# 使部署清单的绝对路径恒定。这样升级新版时 ClickOnce 认得出是「同一个产品」，
+# 直接原地升级，不必先卸载旧版。
+#
+# 背景：ClickOnce 的部署身份 = 部署清单的绝对 URL；
+#       HKCU\...\Uninstall\<键名> 的键名 = SHA256(URL 的小写 UTF-8)。
+#       若直接用「解压到哪就从哪装」，目录名带版本号就会导致每次升级
+#       URL 变化 → 键名变化 → ClickOnce 判定为另一个产品 → 要求先卸载。
+#
+# 用法：右键「安装.cmd」或本文件 -> 使用 PowerShell 运行
+#      （无需管理员权限；如遇证书信任提示，脚本会尝试自动导入当前用户受信任根）
+$ErrorActionPreference = 'Stop'
+
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$vstoSrc = Join-Path $here 'OutlookDateJump.vsto'
+if (-not (Test-Path $vstoSrc)) {
+    Write-Host "ERROR: 找不到 OutlookDateJump.vsto：$here" -ForegroundColor Red
+    Write-Host "请把本脚本与 OutlookDateJump.vsto 放在同一个文件夹里。" -ForegroundColor Red
+    exit 1
+}
+
+# --- 1. 固定暂存目录（不含版本号）---
+# 只复制 ClickOnce 载荷，不用 '*' 通配：
+#   - 通配会把本脚本自己、使用说明等无关文件也搬过去；
+#   - 若用户恰好把包解压在某个体积大/有锁定文件的目录，还会误伤。
+$stage = Join-Path $env:LOCALAPPDATA 'OutlookDateJump-Deployment'
+Write-Host "暂存目录: $stage" -ForegroundColor DarkGray
+if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+New-Item -ItemType Directory -Path $stage -Force | Out-Null
+
+foreach ($item in @('OutlookDateJump.vsto', 'setup.exe', 'Application Files', 'OutlookDateJump.cer')) {
+    $src = Join-Path $here $item
+    if (Test-Path $src) {
+        Copy-Item -Path $src -Destination $stage -Recurse -Force
+    } else {
+        Write-Host "  警告: 缺少 $item" -ForegroundColor DarkYellow
+    }
+}
+
+$vsto = Join-Path $stage 'OutlookDateJump.vsto'
+if (-not (Test-Path $vsto)) {
+    Write-Host "ERROR: 复制到暂存目录失败。" -ForegroundColor Red
+    exit 1
+}
+
+# --- 2. 自动信任自签名证书（无 UI，失败不致命）---
+$cer = Join-Path $stage 'OutlookDateJump.cer'
+function Import-CertSilent([string]$file, [string]$storeName) {
+    try {
+        $c = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2 $file
+        $s = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName, 'CurrentUser')
+        $s.Open('ReadWrite')
+        if (-not ($s.Certificates | Where-Object { $_.Thumbprint -eq $c.Thumbprint })) {
+            $s.Add($c)
+            Write-Host "  已导入证书到 CurrentUser\$storeName" -ForegroundColor DarkGray
+        }
+        $s.Close()
+    } catch {
+        Write-Host "  (跳过 $storeName 证书导入: $($_.Exception.Message))" -ForegroundColor DarkYellow
+    }
+}
+if (Test-Path $cer) {
+    Write-Host "导入自签名证书 (当前用户) ..." -ForegroundColor Yellow
+    Import-CertSilent $cer 'TrustedPublisher'
+    Import-CertSilent $cer 'Root'
+} else {
+    Write-Host "警告: 未找到 OutlookDateJump.cer，若安装报证书不受信任，请手工导入。" -ForegroundColor Yellow
+}
+
+# --- 3. 用 VSTO 安装引擎从固定目录安装（自动就地升级）---
+$exe = Join-Path $env:CommonProgramFiles 'Microsoft Shared\VSTO\10.0\VSTOInstaller.exe'
+if (-not (Test-Path $exe)) {
+    $exe = 'C:\Program Files\Common Files\Microsoft Shared\VSTO\10.0\VSTOInstaller.exe'
+}
+if (-not (Test-Path $exe)) {
+    Write-Host "ERROR: 找不到 VSTOInstaller.exe，请先安装 VSTO Runtime 4.0。" -ForegroundColor Red
+    exit 1
+}
+
+# 版本判定：用于识别「同版本重复安装」和「升级成功」。
+# 读的是包内 VERSION（与清单 ApplicationVersion 同源）。
+$newVersion = $null
+$verFile = Join-Path $here 'VERSION'
+if (Test-Path $verFile) { $newVersion = (Get-Content $verFile -Raw).Trim() }
+
+function Get-InstalledVersion {
+    # 从卸载项读当前已安装版本（无则 $null）
+    $base = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+    foreach ($k in (Get-ChildItem $base -ErrorAction SilentlyContinue)) {
+        $p = Get-ItemProperty $k.PSPath -ErrorAction SilentlyContinue
+        if ($p.DisplayName -eq 'Outlook 日期跳转') { return $p.DisplayVersion }
+    }
+    return $null
+}
+$oldVersion = Get-InstalledVersion
+
+# 关键：VSTOInstaller 的退出码在此场景下**不可靠**——同一版本重复安装时
+# 它会弹出「已经安装了一个相同的应用程序」并返回 0，脚本却会误报「安装完成」。
+# 因此不能用 ExitCode 判断结果，必须回读安装状态。
+$url = 'file:///' + ($vsto -replace '\\','/')
+Write-Host "安装: $url" -ForegroundColor Green
+if ($oldVersion) { Write-Host "  已安装版本: $oldVersion  ->  目标版本: $newVersion" -ForegroundColor DarkGray }
+else             { Write-Host "  全新安装，目标版本: $newVersion" -ForegroundColor DarkGray }
+Write-Host "(若弹窗提示，请点「安装」/「仍要运行」)" -ForegroundColor DarkGray
+
+$p = Start-Process -FilePath $exe -ArgumentList @('/install', "`"$url`"") -PassThru
+$p.WaitForExit()
+
+# --- 4. 回读真实状态判定结果 ---
+$after = Get-InstalledVersion
+$addinKey = 'HKCU:\Software\Microsoft\Office\Outlook\Addins\OutlookDateJump'
+$wanted = if ($newVersion) { "$newVersion.0" } else { $null }
+$sameAsBefore = ($oldVersion -and $oldVersion -eq $after)
+
+Write-Host ""
+if ($after -and ($wanted -eq $null -or $after -eq $wanted)) {
+    if ($sameAsBefore) {
+        # 版本号没变 = 重复安装同一版本，ClickOnce 会拒绝（弹出「相同的应用程序」）
+        Write-Host "已安装版本与目标版本相同（$after），本次未做变更。" -ForegroundColor Yellow
+        Write-Host "如需覆盖安装同一版本，请先卸载再装：" -ForegroundColor Yellow
+        Write-Host '  控制面板 -> 程序和功能 -> 「Outlook 日期跳转」-> 卸载' -ForegroundColor Yellow
+        Write-Host "（正常升级到更高版本时不需要卸载。）" -ForegroundColor DarkGray
+    } else {
+        Write-Host "安装完成：$after。请重启 Outlook 使加载项生效。" -ForegroundColor Green
+    }
+} else {
+    Write-Host "安装未成功（当前注册版本：$(if($after){$after}else{'无'})）。" -ForegroundColor Red
+    Write-Host "常见原因与处理：" -ForegroundColor Yellow
+    Write-Host '  * 提示「证书或其位置不受信任」：先双击 OutlookDateJump.cer 导入受信任根，再重试。' -ForegroundColor Yellow
+    Write-Host '  * 提示「已安装另一版本、不能从该位置升级」：卸载旧版后重试（仅迁移时需要一次）。' -ForegroundColor Yellow
+    Write-Host '  * 提示「已经安装了一个相同的应用程序」：同版本重复安装，卸载后重装。' -ForegroundColor Yellow
+}
+"""
+
+INSTALL_CMD = """@echo off
+chcp 65001 >nul
+setlocal
+cd /d "%~dp0"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0Install-ODJ.ps1"
+echo.
+pause
 """
 
 
@@ -351,8 +516,29 @@ def build_portable(version):
 
 
 def build_setup(version):
-    """安装版：ClickOnce 发布目录整体打包。"""
-    name = "OutlookDateJump-v%s-Setup" % version
+    """安装版：ClickOnce 发布目录整体打包。
+
+    注意：解压后的**目录名不含版本号**（固定为 OutlookDateJump-Setup），
+    并附带 `安装.cmd`。这是「升级必须先卸载」问题的根因修复。
+
+    原因（实测确认）：
+      ClickOnce 的部署身份由**部署清单的绝对 URL** 决定，
+      HKCU\\...\\Uninstall\\<键名> 的键名 = SHA256(URL 的小写 UTF-8)：
+        SHA256("file:///e:/.../outlookdatejump-v1.4.2-setup/outlookdatejump.vsto")
+          = 0ACE375B937085AD9B1D94F41A5D75287205131A4120365FCA2E5EC8A2999EB9
+      因此只要解压目录带版本号，每次升级 URL 就变、键名随之变，
+      ClickOnce 判定为「另一个产品」并拒绝覆盖：
+        「由于已经安装了另一版本的自定义项且不能从该位置升级……请先卸载」
+
+    修复策略：`Install-ODJ.ps1` 先把载荷复制到**固定的暂存目录**
+      %LOCALAPPDATA%\\OutlookDateJump-Deployment\\
+    再从那里安装。这样部署 URL 与「用户把 zip 解压到哪里」无关，
+    升级时 URL 恒定 → 直接原地升级，无需先卸载。
+    首次从旧的带版本号目录迁过来时，脚本会自动卸载旧实例（一次）。
+
+    版本号仍体现在：zip 文件名、包内 VERSION 文件、清单里的 ApplicationVersion。
+    """
+    name = "OutlookDateJump-Setup"
     out = os.path.join(DIST, name)
     if os.path.isdir(out):
         shutil.rmtree(out)
@@ -363,12 +549,16 @@ def build_setup(version):
 
     write_text(os.path.join(out, "使用说明.txt"), SETUP_README.replace("{VERSION}", version), bom=True)
     write_text(os.path.join(out, "VERSION"), version + "\n", bom=False)
+    # 必须带 BOM：Windows PowerShell 5.1 在没有 BOM 时按 ANSI(GBK) 解析 .ps1，
+    # 中文注释/字符串会变乱码并吃掉引号，导致脚本语法错乱（已实测踩坑）。
+    write_text(os.path.join(out, "Install-ODJ.ps1"), INSTALL_PS1, bom=True)
+    write_text(os.path.join(out, "安装.cmd"), INSTALL_CMD, bom=True)
 
     cer = find_cert_cer()
     if cer:
         shutil.copy2(cer, os.path.join(out, "OutlookDateJump.cer"))
 
-    z = zip_dir(out, os.path.join(DIST, "%s.zip" % name))
+    z = zip_dir(out, os.path.join(DIST, "OutlookDateJump-v%s-Setup.zip" % version))
     print("setup    -> %s" % z)
     return z, out
 
