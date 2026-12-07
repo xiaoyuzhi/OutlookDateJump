@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""发布工具：把 dist/ 下的安装包发到 GitHub / Gitee Releases。
+
+用法（仓库根目录下，或任意目录均可——脚本自己定位仓库根）：
+
+    python tools/release.py                    # 预览：检查一切，但不发布
+    python tools/release.py --publish          # 真正发布到两个平台
+    python tools/release.py --publish --platform github
+    python tools/release.py --tag-prefix v     # 用小写 v（默认大写 V）
+
+做的事（幂等，可反复运行）：
+
+  1. 读仓库根 VERSION（唯一事实来源），推导 tag（默认 `V<version>`，如 V1.4.3）
+  2. 从 CHANGELOG.md 抽出 `## [<version>]` 那一节，作为 Release 说明
+  3. 校验 dist/ 下两个包存在且能正常解压（不是空壳/半截文件）
+  4. 创建并推送 tag（已存在且指向同一提交则跳过）
+  5. 创建 Release（已存在则复用，不重复创建）
+  6. 上传资产（同名资产已存在则跳过，避免重复上传）
+
+令牌（按顺序取，取到即用）：
+
+  * 环境变量  GITHUB_TOKEN / GH_TOKEN        GitHub  Personal Access Token
+  * 环境变量  GITEE_TOKEN                    Gitee   Personal Access Token
+  * git 凭据管理器（Windows 上的 GCM）       自动向已保存的 https 凭据兜底
+
+  GitHub token 需要 repo 权限；Gitee token 需要 projects 权限。
+
+安全约定：
+
+  * 令牌只从环境变量 / 凭据管理器读取，绝不写入任何文件，也不回显
+  * 输出里只打印前 4 位 + 长度，便于确认"用的是哪个"而不泄露
+  * 需要联网的操作全部走 --publish 开关，默认是"预演（dry-run）"
+
+退出码：0 成功；1 失败；2 用法/前置条件错误
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DIST = os.path.join(ROOT, "dist")
+CHANGELOG = os.path.join(ROOT, "CHANGELOG.md")
+VERSION_FILE = os.path.join(ROOT, "VERSION")
+
+# 发布到 Release 的资产（顺序即上传顺序）
+ASSET_SUFFIXES = ["-Setup.zip", "-Portable.zip"]
+
+TIMEOUT = 300
+
+
+# ---------------------------------------------------------------------------
+# 控制台编码
+# ---------------------------------------------------------------------------
+def _init_console():
+    """让中文在 Windows 控制台/重定向里都正常显示。
+
+    坑：cp936 控制台下直接 print 中文，或输出被重定向成文件时，
+    会抛 UnicodeEncodeError 或变成乱码。这里统一成 UTF-8 并忽略无法编码的字符。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+_init_console()
+
+
+# ---------------------------------------------------------------------------
+# 基础工具
+# ---------------------------------------------------------------------------
+def die(msg, code=1):
+    print("ERROR: %s" % msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def note(msg):
+    print("  %s" % msg)
+
+
+def sh(cmd, cwd=ROOT, check=True):
+    """跑一条命令，返回 (returncode, stdout, stderr)。"""
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if check and p.returncode != 0:
+        die("命令失败: %s\n  stdout: %s\n  stderr: %s"
+            % (" ".join(cmd), p.stdout.strip(), p.stderr.strip()))
+    return p.returncode, p.stdout, p.stderr
+
+
+def read_version():
+    """读仓库根 VERSION。格式 MAJOR.MINOR.PATCH[-预发布]，与 csproj 保持一致。"""
+    if not os.path.isfile(VERSION_FILE):
+        die("找不到 VERSION 文件: %s" % VERSION_FILE, 2)
+    with open(VERSION_FILE, "r", encoding="utf-8-sig") as f:
+        raw = f.read().strip()
+    if not re.match(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$", raw):
+        die("VERSION 不是合法的 SemVer: %r" % raw, 2)
+    return raw
+
+
+def is_prerelease(version):
+    return "-" in version
+
+
+def extract_changelog_section(version):
+    """从 CHANGELOG.md 抽出 `## [<version>]` 那一节的正文（不含标题行）。
+
+    找不到就返回 None——调用方会退化成"无说明"，不阻断发布。
+    """
+    if not os.path.isfile(CHANGELOG):
+        return None
+    with open(CHANGELOG, "r", encoding="utf-8-sig") as f:
+        lines = f.read().splitlines()
+
+    start = None
+    for i, ln in enumerate(lines):
+        if re.match(r"^##\s+\[?%s\]?(?:\s|$)" % re.escape(version), ln.strip()):
+            start = i + 1
+            break
+    if start is None:
+        return None
+
+    body = []
+    for ln in lines[start:]:
+        if ln.startswith("## "):
+            break
+        body.append(ln)
+    text = "\n".join(body).strip()
+    return text or None
+
+
+def check_assets(version):
+    """校验 dist/ 下的两个包存在、非空、可正常解压。返回 [(路径, 大小)]。"""
+    found = []
+    for suffix in ASSET_SUFFIXES:
+        path = os.path.join(DIST, "OutlookDateJump-v%s%s" % (version, suffix))
+        if not os.path.isfile(path):
+            die("缺少发布资产: %s\n请先运行 build_publish.cmd 和 make_packages.py" % path, 2)
+        size = os.path.getsize(path)
+        if size < 4096:
+            die("资产体积异常（%d 字节），像是半截文件: %s" % (size, path), 2)
+        try:
+            with zipfile.ZipFile(path) as z:
+                bad = z.testzip()
+                if bad is not None:
+                    die("zip 内文件损坏: %s -> %s" % (path, bad), 2)
+                n = len(z.namelist())
+        except zipfile.BadZipFile:
+            die("不是合法的 zip: %s" % path, 2)
+        if n == 0:
+            die("zip 是空的: %s" % path, 2)
+        found.append((path, size, n))
+    return found
+
+
+# ---------------------------------------------------------------------------
+# 令牌
+# ---------------------------------------------------------------------------
+def _summarize_token(tok):
+    """只在输出里暴露极少量信息，够确认"用的是哪个"即可。"""
+    if not tok:
+        return "(无)"
+    return "%s…（长度 %d）" % (tok[:4], len(tok))
+
+
+def _from_git_credential(host):
+    """向 git 凭据管理器要 host 的 https 凭据（Windows 上通常是 GCM）。
+
+    这是"本机已登录过 Git"时最省事的方式：不需要用户再配环境变量。
+    拿不到就返回 None，绝不抛异常打断流程。
+    """
+    helper = shutil.which("git-credential-manager") or shutil.which("git-credential-manager-core")
+    if not helper:
+        # GCM 通常不在 PATH，退回到 Git for Windows 的常见安装位置
+        for cand in (
+            r"C:\Program Files\Git\mingw64\bin\git-credential-manager.exe",
+            r"C:\Program Files\Git\mingw64\libexec\git-core\git-credential-manager.exe",
+            r"C:\Program Files (x86)\Git\mingw64\bin\git-credential-manager.exe",
+        ):
+            if os.path.isfile(cand):
+                helper = cand
+                break
+    if not helper:
+        return None
+    try:
+        p = subprocess.run(
+            [helper, "get"],
+            input="protocol=https\nhost=%s\n\n" % host,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60,
+        )
+        if p.returncode != 0:
+            return None
+        for ln in p.stdout.splitlines():
+            if ln.startswith("password="):
+                return ln[len("password="):].strip() or None
+    except Exception:
+        return None
+    return None
+
+
+def resolve_token(platform):
+    """按优先级解析令牌：环境变量 -> （仅 GitHub）git 凭据管理器。
+
+    为什么 Gitee 不走凭据管理器兜底：
+      Git 凭据里存的是 **登录密码**，而 Gitee 的 Releases API 只认
+      Personal Access Token。拿密码去调必然 401（实测：
+      "401 Unauthorized: Access token does not exist"），
+      与其给出误导性的失败，不如明确提示用户去生成 token。
+    """
+    env_names = {
+        "github": ["GITHUB_TOKEN", "GH_TOKEN"],
+        "gitee": ["GITEE_TOKEN"],
+    }[platform]
+    for name in env_names:
+        v = os.environ.get(name, "").strip()
+        if v:
+            return v, "env:%s" % name
+
+    if platform == "github":
+        # GitHub 的 PAT 可以当 https 密码用，GCM 存的就是它，可以直接复用
+        v = _from_git_credential("github.com")
+        if v:
+            return v, "git-credential(github.com)"
+    return None, None
+
+
+# ---------------------------------------------------------------------------
+# HTTP（用标准库，避免给贡献者增加 requests 依赖）
+# ---------------------------------------------------------------------------
+def http_json(url, token, method="GET", payload=None, platform="github",
+              extra_headers=None, allow_fail=False):
+    """发一个 JSON 请求，返回 (status, dict/list 或 None)。"""
+    import urllib.request
+    import urllib.error
+
+    headers = {"User-Agent": "OutlookDateJump-release", "Accept": "application/json"}
+    if token:
+        if platform == "github":
+            headers["Authorization"] = "token %s" % token
+        else:
+            # Gitee 用 access_token 查询参数（见下方 URL 拼装）
+            pass
+    if extra_headers:
+        headers.update(extra_headers)
+
+    actual_url = url
+    if platform == "gitee" and token and "access_token=" not in url:
+        sep = "&" if "?" in url else "?"
+        actual_url = "%s%saccess_token=%s" % (url, sep, token)
+
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json; charset=utf-8"
+
+    req = urllib.request.Request(actual_url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            if not raw.strip():
+                return resp.status, None
+            return resp.status, json.loads(raw)
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", "replace")
+        if allow_fail:
+            return e.code, {"_error": body}
+        die("%s 请求失败 (HTTP %d)\n  %s\n  %s"
+            % (platform, e.code, url, body[:800]))
+    except Exception as e:
+        if allow_fail:
+            return 0, {"_error": str(e)}
+        die("%s 请求异常: %s\n  %s" % (platform, e, url))
+
+
+def upload_asset(platform, upload_url, token, file_path, asset_name):
+    """上传一个资产文件。返回 True=已上传，False=已存在被跳过。"""
+    import urllib.request
+    import urllib.error
+
+    with open(file_path, "rb") as f:
+        blob = f.read()
+
+    if platform == "github":
+        # GitHub 用专门的 uploads 主机，且需带上 name
+        url = upload_url.split("{")[0] + "?name=" + urllib.parse.quote(asset_name)
+        headers = {
+            "Authorization": "token %s" % token,
+            "User-Agent": "OutlookDateJump-release",
+            "Content-Type": "application/zip",
+            "Content-Length": str(len(blob)),
+        }
+        req = urllib.request.Request(url, data=blob, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                json.loads(resp.read().decode("utf-8", "replace"))
+                return True
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", "replace")
+            # 422 + already_exists 视为"已上传过"
+            if e.code == 422 and "already_exists" in body:
+                note("已存在，跳过: %s" % asset_name)
+                return False
+            die("上传失败 (HTTP %d): %s\n  %s" % (e.code, asset_name, body[:600]))
+    else:
+        # Gitee 用 multipart/form-data
+        boundary = "----ODJBoundary" + os.urandom(8).hex()
+        head = (
+            "--%s\r\n"
+            'Content-Disposition: form-data; name="file"; filename="%s"\r\n'
+            "Content-Type: application/zip\r\n\r\n" % (boundary, asset_name)
+        ).encode("utf-8")
+        tail = ("\r\n--%s--\r\n" % boundary).encode("utf-8")
+        body = head + blob + tail
+        headers = {
+            "User-Agent": "OutlookDateJump-release",
+            "Content-Type": "multipart/form-data; boundary=%s" % boundary,
+            "Content-Length": str(len(body)),
+        }
+        req = urllib.request.Request(upload_url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                json.loads(resp.read().decode("utf-8", "replace"))
+                return True
+        except urllib.error.HTTPError as e:
+            b = e.read().decode("utf-8", "replace")
+            # Gitee 对重名附件会报错；宽松处理成"已存在"
+            if "already" in b.lower() or "exist" in b.lower():
+                note("已存在，跳过: %s" % asset_name)
+                return False
+            die("上传失败 (HTTP %d): %s\n  %s" % (e.code, asset_name, b[:600]))
+    return True
+
+
+# ---------------------------------------------------------------------------
+# git
+# ---------------------------------------------------------------------------
+def repo_slug(remote_name):
+    """从远程 URL 解析 (owner, repo)。支持 https 与 ssh 两种写法。"""
+    rc, out, _ = sh(["git", "remote", "get-url", remote_name], check=False)
+    if rc != 0 or not out.strip():
+        return None
+    url = out.strip()
+    m = re.search(r"[/:]([^/:]+)/([^/]+?)(?:\.git)?$", url)
+    if not m:
+        return None
+    return m.group(1), m.group(2)
+
+
+def head_sha():
+    _, out, _ = sh(["git", "rev-parse", "HEAD"])
+    return out.strip()
+
+
+def tag_exists(tag):
+    rc, _, _ = sh(["git", "rev-parse", "-q", "--verify", "refs/tags/%s" % tag], check=False)
+    return rc == 0
+
+
+def tag_sha(tag):
+    """取 tag 指向的提交（对 annotated tag 解引用）。"""
+    rc, out, _ = sh(["git", "rev-parse", "--verify", "-q", "%s^{commit}" % tag], check=False)
+    return out.strip() if rc == 0 else None
+
+
+def ensure_tag(tag, publish, changelog_note):
+    """确保本地有 tag；已存在但指向别的提交则报错（不擅自移动已发布的 tag）。"""
+    want = head_sha()
+    if tag_exists(tag):
+        got = tag_sha(tag)
+        if got and got != want:
+            die("tag %s 已存在但指向 %s，而当前 HEAD 是 %s。\n"
+                "为安全起见不移动已存在的 tag——请确认版本号是否该递增，"
+                "或先删除该 tag 再重试。" % (tag, got[:7], want[:7]))
+        note("tag 已存在且指向当前提交: %s" % tag)
+    else:
+        # annotated tag，附一句发布说明
+        msg = changelog_note or ("Release %s" % tag)
+        # tag message 不适合太长，取前几行
+        short = "\n".join(msg.splitlines()[:6]).strip() or ("Release %s" % tag)
+        if publish:
+            sh(["git", "tag", "-a", tag, "-m", short])
+            note("已创建 tag: %s" % tag)
+        else:
+            note("[dry-run] 将创建 tag: %s" % tag)
+
+    # 推送 tag（两个远程都推，任一失败不致命——用户可能只用一个仓库）
+    if publish:
+        for remote in ("origin", "gitee"):
+            rc, _, err = sh(["git", "push", remote, tag], check=False)
+            if rc == 0:
+                note("已推送 tag 到 %s" % remote)
+            else:
+                note("推送 tag 到 %s 失败（若未配置该远程可忽略）: %s"
+                     % (remote, err.strip().splitlines()[-1] if err.strip() else ""))
+    else:
+        note("[dry-run] 将推送 tag 到 origin / gitee")
+
+
+# ---------------------------------------------------------------------------
+# 各平台发布
+# ---------------------------------------------------------------------------
+def publish_github(version, tag, changelog, assets, publish):
+    token, src = resolve_token("github")
+    if not token:
+        note("未找到 GitHub 令牌，跳过 GitHub（可设 GITHUB_TOKEN 环境变量）")
+        return None
+    slug = repo_slug("origin")
+    if not slug:
+        note("无法解析 origin 远程地址，跳过 GitHub")
+        return None
+    owner, repo = slug
+    api = "https://api.github.com/repos/%s/%s" % (owner, repo)
+    note("GitHub: %s/%s  令牌来自 %s" % (owner, repo, src))
+
+    # 令牌自检
+    status, me = http_json("https://api.github.com/user", token, allow_fail=True)
+    if status != 200:
+        die("GitHub 令牌无效 (HTTP %s): %s" % (status, (me or {}).get("_error", "")[:300]))
+    note("令牌身份: %s" % (me or {}).get("login", "?"))
+
+    # 查已有 Release
+    status, rel = http_json("%s/releases/tags/%s" % (api, tag), token, allow_fail=True)
+    if status == 200 and rel:
+        note("Release 已存在，复用: %s" % rel.get("html_url"))
+    else:
+        if not publish:
+            note("[dry-run] 将创建 Release: tag=%s name=OutlookDateJump" % tag)
+            rel = None
+        else:
+            payload = {
+                "tag_name": tag,
+                "name": "OutlookDateJump",
+                "body": changelog or ("Release %s" % tag),
+                "draft": False,
+                "prerelease": is_prerelease(version),
+            }
+            _, rel = http_json("%s/releases" % api, token, method="POST", payload=payload)
+            note("已创建 Release: %s" % rel.get("html_url"))
+
+    if rel is None:
+        return {"platform": "github", "url": "(dry-run)", "uploaded": 0}
+
+    # 上传资产
+    existing = {a.get("name") for a in (rel.get("assets") or [])}
+    uploaded = 0
+    for path, size, _n in assets:
+        name = os.path.basename(path)
+        if name in existing:
+            note("资产已存在，跳过: %s" % name)
+            continue
+        if not publish:
+            note("[dry-run] 将上传 %s (%.0f KB)" % (name, size / 1024.0))
+            continue
+        if upload_asset("github", rel["upload_url"], token, path, name):
+            note("已上传 %s (%.0f KB)" % (name, size / 1024.0))
+            uploaded += 1
+    return {"platform": "github", "url": rel.get("html_url"), "uploaded": uploaded}
+
+
+def publish_gitee(version, tag, changelog, assets, publish):
+    token, src = resolve_token("gitee")
+    if not token:
+        note("未找到 Gitee 令牌，跳过 Gitee（可设 GITEE_TOKEN 环境变量）")
+        return None
+    slug = repo_slug("gitee")
+    if not slug:
+        note("无法解析 gitee 远程地址，跳过 Gitee")
+        return None
+    owner, repo = slug
+    api = "https://gitee.com/api/v5/repos/%s/%s" % (owner, repo)
+    note("Gitee: %s/%s  令牌来自 %s" % (owner, repo, src))
+
+    # 令牌自检
+    status, me = http_json("https://gitee.com/api/v5/user", token, platform="gitee",
+                           allow_fail=True)
+    if status != 200:
+        die("Gitee 令牌无效 (HTTP %s): %s" % (status, (me or {}).get("_error", "")[:300]))
+    note("令牌身份: %s" % (me or {}).get("login", "?"))
+
+    # 查已有 Release（Gitee 没有 "按 tag 查" 的接口，只能拉列表比对）
+    status, rels = http_json("%s/releases?per_page=100" % api, token, platform="gitee",
+                             allow_fail=True)
+    rel = None
+    if status == 200 and isinstance(rels, list):
+        for r in rels:
+            if r.get("tag_name") == tag:
+                rel = r
+                break
+    if rel:
+        note("Release 已存在，复用: id=%s" % rel.get("id"))
+    else:
+        if not publish:
+            note("[dry-run] 将创建 Release: tag=%s name=OutlookDateJump" % tag)
+        else:
+            payload = {
+                "tag_name": tag,
+                "name": "OutlookDateJump",
+                "body": changelog or ("Release %s" % tag),
+                "prerelease": is_prerelease(version),
+                "target_commitish": "main",
+            }
+            _, rel = http_json("%s/releases" % api, token, method="POST",
+                               payload=payload, platform="gitee")
+            note("已创建 Release: id=%s" % rel.get("id"))
+
+    if rel is None:
+        return {"platform": "gitee", "url": "(dry-run)", "uploaded": 0}
+
+    existing = {a.get("name") for a in (rel.get("assets") or [])}
+    uploaded = 0
+    for path, size, _n in assets:
+        name = os.path.basename(path)
+        if name in existing:
+            note("资产已存在，跳过: %s" % name)
+            continue
+        if not publish:
+            note("[dry-run] 将上传 %s (%.0f KB)" % (name, size / 1024.0))
+            continue
+        upload_url = "%s/releases/%s/attach_files" % (api, rel.get("id"))
+        if upload_asset("gitee", upload_url, token, path, name):
+            note("已上传 %s (%.0f KB)" % (name, size / 1024.0))
+            uploaded += 1
+    return {"platform": "gitee", "url": rel.get("html_url") or
+            "https://gitee.com/%s/%s/releases/tag/%s" % (owner, repo, tag),
+            "uploaded": uploaded}
+
+
+# ---------------------------------------------------------------------------
+# main
+# ---------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser(
+        description="把 dist/ 下的安装包发布到 GitHub / Gitee Releases",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    ap.add_argument("--publish", action="store_true",
+                    help="真正执行发布（默认只预演检查）")
+    ap.add_argument("--platform", choices=["all", "github", "gitee"], default="all",
+                    help="发布到哪个平台（默认 all）")
+    ap.add_argument("--tag-prefix", default="V",
+                    help="tag 前缀（默认 V，即 V1.4.3）")
+    ap.add_argument("--note", default=None,
+                    help="覆盖 Release 说明（默认取 CHANGELOG 对应版本那一节）")
+    args = ap.parse_args()
+
+    # 必须在 git 仓库里跑
+    rc, _, _ = sh(["git", "rev-parse", "--is-inside-work-tree"], check=False)
+    if rc != 0:
+        die("当前目录不是 git 仓库: %s" % ROOT, 2)
+
+    version = read_version()
+    tag = "%s%s" % (args.tag_prefix, version)
+    changelog = args.note or extract_changelog_section(version)
+
+    print("=" * 68)
+    print("版本     : %s" % version)
+    print("tag      : %s" % tag)
+    print("提交     : %s" % head_sha()[:7])
+    print("模式     : %s" % ("发布 PUBLISH" if args.publish else "预演 DRY-RUN（加 --publish 才会真正发布）"))
+    print("=" * 68)
+
+    if changelog:
+        first = changelog.splitlines()[0].strip() if changelog.splitlines() else ""
+        print("说明来源 : CHANGELOG.md（%d 行，首行：%s）" % (len(changelog.splitlines()), first))
+    else:
+        print("说明来源 : 无（CHANGELOG.md 里没有 %s 这一节，将用占位说明）" % version)
+
+    # 工作区必须干净，避免把未提交的改动发出去
+    rc, porcelain, _ = sh(["git", "status", "--porcelain"], check=False)
+    if rc == 0 and porcelain.strip():
+        print()
+        print("警告：工作区有未提交改动：")
+        for ln in porcelain.strip().splitlines()[:10]:
+            print("   %s" % ln)
+        if args.publish:
+            die("发布前请先提交或清理工作区。", 2)
+        print("（预演模式继续；正式发布会被拒绝）")
+
+    print("\n[1/3] 校验发布资产")
+    assets = check_assets(version)
+    for path, size, n in assets:
+        note("%-52s %7.0f KB  %d 项" % (os.path.basename(path), size / 1024.0, n))
+
+    print("\n[2/3] 处理 tag")
+    ensure_tag(tag, args.publish, changelog)
+
+    print("\n[3/3] 发布到 Releases")
+    results = []
+    if args.platform in ("all", "github"):
+        results.append(publish_github(version, tag, changelog, assets, args.publish))
+    if args.platform in ("all", "gitee"):
+        results.append(publish_gitee(version, tag, changelog, assets, args.publish))
+
+    print("\n" + "=" * 68)
+    ok = False
+    for r in results:
+        if not r:
+            continue
+        ok = True
+        print("%-8s %s" % (r["platform"], r["url"]))
+    if not ok:
+        print("没有任何平台完成发布（缺令牌或远程地址）。")
+        print("提示：设 GITHUB_TOKEN / GITEE_TOKEN 环境变量后重试。")
+        return 2
+    print("=" * 68)
+    if not args.publish:
+        print("\n以上为预演结果。确认无误后加 --publish 真正发布。")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
